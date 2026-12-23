@@ -1,0 +1,21 @@
+name: arrow-stats
+version: 0.1.0
+
+authors:
+  - Stephen Belanger
+
+description: |
+  Zero-allocation columnar statistics collector (`Arrow::Stats::Collector`),
+  sound min/max/null/partition pruner (`Arrow::Stats::Pruner`), and thread-safe
+  scan telemetry (`Arrow::Stats::ReadMetrics`) for Crystal Arrow formats.
+
+dependencies:
+  arrow-array:
+    github: arrow-cr/arrow-array
+    branch: main
+  arrow-predicate:
+    github: arrow-cr/arrow-predicate
+    branch: main
+
+crystal: '>= 1.22.0'
+license: MIT
