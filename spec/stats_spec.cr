@@ -350,6 +350,8 @@ describe Arrow::Stats::ReadMetrics do
           metrics.record_files_read
           metrics.record_row_groups_read
           metrics.record_row_groups_pruned
+          metrics.record_stripes_read
+          metrics.record_stripes_pruned
           metrics.record_bloom_pruned
           metrics.record_rows_read(10)
           metrics.record_bytes_read(64)
@@ -365,12 +367,27 @@ describe Arrow::Stats::ReadMetrics do
     metrics.files_read.should eq(800_i64)
     metrics.row_groups_read.should eq(800_i64)
     metrics.row_groups_pruned.should eq(800_i64)
+    metrics.stripes_read.should eq(800_i64)
+    metrics.stripes_pruned.should eq(800_i64)
     metrics.bloom_pruned.should eq(800_i64)
     metrics.rows_read.should eq(8_000_i64)
     metrics.bytes_read.should eq(51_200_i64)
 
+    other = Arrow::Stats::ReadMetrics.new
+    other.record_stripe_read(3)
+    other.record_stripe_pruned(5)
+    other.record_rows_read(42)
+    metrics.merge(other)
+    metrics.stripes_read.should eq(803_i64)
+    metrics.stripes_pruned.should eq(805_i64)
+    metrics.rows_read.should eq(8_042_i64)
+    metrics.to_s.should contain("stripes_read=803")
+    metrics.to_s.should contain("stripes_pruned=805")
+
     metrics.reset
     metrics.files_total.should eq(0_i64)
+    metrics.stripes_read.should eq(0_i64)
+    metrics.stripes_pruned.should eq(0_i64)
     metrics.rows_read.should eq(0_i64)
     metrics.bytes_read.should eq(0_i64)
   end
