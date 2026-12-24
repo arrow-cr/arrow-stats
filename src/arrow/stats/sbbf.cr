@@ -11,13 +11,24 @@ module Arrow
     # - `Float64` -> `unsafe_as(UInt64)` 8 little-endian bytes (`xxh64_u64`)
     # - `Float32` -> `unsafe_as(UInt32)` 4 little-endian bytes (`xxh64_u32`)
     # - `String` / `Bytes` -> raw UTF-8 / byte slice (`xxh64_bytes`)
+    #
+    # ```
+    # h1 = Arrow::Stats::Hasher.hash_i64(42_i64)
+    # h2 = Arrow::Stats::Hasher.hash_string("arrow")
+    # combined = Arrow::Stats::Hasher.combine(h1, h2)
+    # ```
     module Hasher
       extend self
 
+      # XXH64 mixing prime 1 (`11400714785074694791`).
       PRIME64_1 = 0x9E3779B185EBCA87_u64
+      # XXH64 mixing prime 2 (`14029467366897019727`).
       PRIME64_2 = 0xC2B2AE3D27D4EB4F_u64
+      # XXH64 mixing prime 3 (`1609587929392839161`).
       PRIME64_3 = 0x165667B19E3779F9_u64
+      # XXH64 mixing prime 4 (`9650029242287828579`).
       PRIME64_4 = 0x85EBCA77C2B2AE63_u64
+      # XXH64 mixing prime 5 (`2870177450012600261`).
       PRIME64_5 = 0x27D4EB2F165667C5_u64
 
       @[AlwaysInline]
@@ -64,36 +75,43 @@ module Arrow
         xxh64_avalanche(h)
       end
 
+      # Computes the Parquet SBBF XXH64 hash of an unsigned 64-bit integer.
       @[AlwaysInline]
       def hash_u64(v : UInt64) : UInt64
         xxh64_u64(v)
       end
 
+      # Computes the Parquet SBBF XXH64 hash of a signed 64-bit integer.
       @[AlwaysInline]
       def hash_i64(v : Int64) : UInt64
         xxh64_u64(v.to_u64!)
       end
 
+      # Computes the Parquet SBBF XXH64 hash of an unsigned 32-bit integer.
       @[AlwaysInline]
       def hash_u32(v : UInt32) : UInt64
         xxh64_u32(v)
       end
 
+      # Computes the Parquet SBBF XXH64 hash of a signed 32-bit integer.
       @[AlwaysInline]
       def hash_i32(v : Int32) : UInt64
         xxh64_u32(v.to_u32!)
       end
 
+      # Computes the Parquet SBBF XXH64 hash of a `Float64` bit pattern.
       @[AlwaysInline]
       def hash_f64(v : Float64) : UInt64
         xxh64_u64(v.unsafe_as(UInt64))
       end
 
+      # Computes the Parquet SBBF XXH64 hash of a `Float32` bit pattern.
       @[AlwaysInline]
       def hash_f32(v : Float32) : UInt64
         xxh64_u32(v.unsafe_as(UInt32))
       end
 
+      # Mixes two 64-bit hashes `h1` and `h2` into a composite 64-bit hash.
       @[AlwaysInline]
       def combine(h1 : UInt64, h2 : UInt64) : UInt64
         h = h1 ^ (rotl64(h2 &* PRIME64_2, 31) &* PRIME64_1)
@@ -176,81 +194,97 @@ module Arrow
         xxh64_avalanche(h64)
       end
 
+      # Computes the XXH64 hash over `len` raw bytes starting at `ptr`.
       @[AlwaysInline]
       def hash_bytes(ptr : Pointer(UInt8), len : Int32) : UInt64
         xxh64_bytes(ptr, len)
       end
 
+      # Computes the XXH64 hash of the UTF-8 bytes of `s`.
       @[AlwaysInline]
       def hash_string(s : String) : UInt64
         xxh64_bytes(s.to_unsafe, s.bytesize)
       end
 
+      # Computes the XXH64 hash of the byte slice `b`.
       @[AlwaysInline]
       def hash_slice(b : Bytes) : UInt64
         xxh64_bytes(b.to_unsafe, b.size)
       end
 
+      # Hashes an `Int64` value using Parquet SBBF XXH64.
       @[AlwaysInline]
       def hash_value(v : Int64) : UInt64
         hash_i64(v)
       end
 
+      # Hashes an `Int32` value using Parquet SBBF XXH64.
       @[AlwaysInline]
       def hash_value(v : Int32) : UInt64
         hash_i32(v)
       end
 
+      # Hashes an `Int16` value widened to `Int32`.
       @[AlwaysInline]
       def hash_value(v : Int16) : UInt64
         hash_i32(v.to_i32)
       end
 
+      # Hashes an `Int8` value widened to `Int32`.
       @[AlwaysInline]
       def hash_value(v : Int8) : UInt64
         hash_i32(v.to_i32)
       end
 
+      # Hashes a `UInt64` value using Parquet SBBF XXH64.
       @[AlwaysInline]
       def hash_value(v : UInt64) : UInt64
         hash_u64(v)
       end
 
+      # Hashes a `UInt32` value using Parquet SBBF XXH64.
       @[AlwaysInline]
       def hash_value(v : UInt32) : UInt64
         hash_u32(v)
       end
 
+      # Hashes a `UInt16` value widened to `UInt32`.
       @[AlwaysInline]
       def hash_value(v : UInt16) : UInt64
         hash_u32(v.to_u32)
       end
 
+      # Hashes a `UInt8` value widened to `UInt32`.
       @[AlwaysInline]
       def hash_value(v : UInt8) : UInt64
         hash_u32(v.to_u32)
       end
 
+      # Hashes a `Float64` value using its IEEE-754 bit pattern.
       @[AlwaysInline]
       def hash_value(v : Float64) : UInt64
         hash_f64(v)
       end
 
+      # Hashes a `Float32` value using its IEEE-754 bit pattern.
       @[AlwaysInline]
       def hash_value(v : Float32) : UInt64
         hash_f32(v)
       end
 
+      # Hashes a `String` value using its UTF-8 bytes.
       @[AlwaysInline]
       def hash_value(v : String) : UInt64
         hash_string(v)
       end
 
+      # Hashes a `Bytes` slice.
       @[AlwaysInline]
       def hash_value(v : Bytes) : UInt64
         hash_slice(v)
       end
 
+      # Hashes a `Bool` value (`1_u32` for `true`, `0_u32` for `false`).
       @[AlwaysInline]
       def hash_value(v : Bool) : UInt64
         hash_u32(v ? 1_u32 : 0_u32)
@@ -316,11 +350,16 @@ module Arrow
     # sbbf.might_contain?("order-99") # => false
     # ```
     struct SplitBlockBloomFilter
+      # Number of bytes in a single 256-bit SBBF block.
       BYTES_PER_BLOCK = 32
-      WORDS_PER_BLOCK =  8
-      MIN_BYTES       = 32
-      MAX_BYTES       = 128 * 1024 * 1024 # 128 MiB Parquet spec ceiling
+      # Number of 32-bit words in a single 256-bit SBBF block.
+      WORDS_PER_BLOCK = 8
+      # Minimum valid filter byte size (one 32-byte block).
+      MIN_BYTES = 32
+      # Maximum valid filter byte size (128 MiB per the Apache Parquet specification).
+      MAX_BYTES = 128 * 1024 * 1024
 
+      # Standard Apache Parquet 8-lane multiplicative hash salts.
       SALT = StaticArray[
         0x47b6137b_u32,
         0x44974d91_u32,
@@ -332,7 +371,9 @@ module Arrow
         0x5c6bfb31_u32,
       ]
 
+      # Number of 256-bit blocks in this filter.
       getter num_blocks : Int32
+      # Total byte size of the filter (`num_blocks * BYTES_PER_BLOCK`).
       getter num_bytes : Int32
 
       @num_blocks_u64 : UInt64
@@ -403,6 +444,8 @@ module Arrow
         bf
       end
 
+      # Allocates a zero-initialized `SplitBlockBloomFilter` of `num_bytes`
+      # (must be a non-zero multiple of `BYTES_PER_BLOCK`).
       @[AlwaysInline]
       def initialize(num_bytes : Int32)
         if num_bytes < MIN_BYTES || (num_bytes & (BYTES_PER_BLOCK - 1)) != 0
@@ -419,10 +462,12 @@ module Arrow
         @blocks = Pointer(UInt32).new(aligned_addr)
       end
 
+      # Returns the total number of bits in this filter (`num_bytes * 8`).
       def bit_size : Int64
         @num_bytes.to_i64 * 8_i64
       end
 
+      # Returns a 64-byte-aligned raw pointer to the underlying `UInt32` block array.
       @[AlwaysInline]
       def blocks_ptr : Pointer(UInt32)
         @blocks
@@ -481,53 +526,61 @@ module Arrow
         might_contain_hash?(h)
       end
 
-      # Explicit zero-overhead typed insert helpers
+      # Inserts a signed 64-bit integer directly without boxing.
       @[AlwaysInline]
       def insert_i64(value : Int64) : Nil
         insert_hash(Hasher.xxh64_u64(value.to_u64!))
       end
 
+      # Inserts an unsigned 64-bit integer directly without boxing.
       @[AlwaysInline]
       def insert_u64(value : UInt64) : Nil
         insert_hash(Hasher.xxh64_u64(value))
       end
 
+      # Inserts a signed 32-bit integer directly without boxing.
       @[AlwaysInline]
       def insert_i32(value : Int32) : Nil
         insert_hash(Hasher.xxh64_u32(value.to_u32!))
       end
 
+      # Inserts an unsigned 32-bit integer directly without boxing.
       @[AlwaysInline]
       def insert_u32(value : UInt32) : Nil
         insert_hash(Hasher.xxh64_u32(value))
       end
 
+      # Inserts a `Float64` directly without boxing.
       @[AlwaysInline]
       def insert_f64(value : Float64) : Nil
         insert_hash(Hasher.xxh64_u64(value.unsafe_as(UInt64)))
       end
 
+      # Inserts a `Float32` directly without boxing.
       @[AlwaysInline]
       def insert_f32(value : Float32) : Nil
         insert_hash(Hasher.xxh64_u32(value.unsafe_as(UInt32)))
       end
 
-      # Explicit zero-overhead typed membership test helpers
+      # Returns `true` if `value` (`Int64`) might be present in this filter.
       @[AlwaysInline]
       def might_contain_i64?(value : Int64) : Bool
         might_contain_hash?(Hasher.xxh64_u64(value.to_u64!))
       end
 
+      # Returns `true` if `value` (`UInt64`) might be present in this filter.
       @[AlwaysInline]
       def might_contain_u64?(value : UInt64) : Bool
         might_contain_hash?(Hasher.xxh64_u64(value))
       end
 
+      # Returns `true` if `value` (`Int32`) might be present in this filter.
       @[AlwaysInline]
       def might_contain_i32?(value : Int32) : Bool
         might_contain_hash?(Hasher.xxh64_u32(value.to_u32!))
       end
 
+      # Returns `true` if `value` (`UInt32`) might be present in this filter.
       @[AlwaysInline]
       def might_contain_u32?(value : UInt32) : Bool
         might_contain_hash?(Hasher.xxh64_u32(value))
@@ -572,6 +625,7 @@ module Arrow
         end
       end
 
+      # Batch-inserts all pre-computed 64-bit hashes from `hashes`.
       @[AlwaysInline]
       def insert_hashes(hashes : Slice(UInt64) | Array(UInt64)) : Nil
         insert_hashes(hashes.to_unsafe, hashes.size)
@@ -599,6 +653,7 @@ module Arrow
         end
       end
 
+      # Batch-inserts all `Int64` keys from `values`.
       @[AlwaysInline]
       def insert_int64_slice(values : Slice(Int64) | Array(Int64)) : Nil
         insert_int64_slice(values.to_unsafe, values.size)
@@ -625,6 +680,7 @@ module Arrow
         end
       end
 
+      # Batch-inserts all `UInt64` keys from `values`.
       @[AlwaysInline]
       def insert_uint64_slice(values : Slice(UInt64) | Array(UInt64)) : Nil
         insert_uint64_slice(values.to_unsafe, values.size)
@@ -651,6 +707,7 @@ module Arrow
         end
       end
 
+      # Batch-inserts all `Int32` keys from `values`.
       @[AlwaysInline]
       def insert_int32_slice(values : Slice(Int32) | Array(Int32)) : Nil
         insert_int32_slice(values.to_unsafe, values.size)
@@ -677,6 +734,7 @@ module Arrow
         end
       end
 
+      # Batch-inserts all `UInt32` keys from `values`.
       @[AlwaysInline]
       def insert_uint32_slice(values : Slice(UInt32) | Array(UInt32)) : Nil
         insert_uint32_slice(values.to_unsafe, values.size)
@@ -738,6 +796,7 @@ module Arrow
         total
       end
 
+      # Returns the fraction of bits set (`set_bit_count / bit_size`) in `[0.0, 1.0]`.
       def fill_ratio : Float64
         set_bit_count.to_f64 / bit_size.to_f64
       end

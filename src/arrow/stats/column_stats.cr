@@ -22,6 +22,8 @@ module Arrow
       # Total number of IEEE-754 `NaN` values observed (for floating-point columns).
       getter nan_count : Int64
 
+      # Creates a `ColumnStats` summary with optional `null_count`, `min`, `max`,
+      # `distinct_count`, and `nan_count`.
       def initialize(
         @null_count : Int64 = 0_i64,
         @min : Arrow::PredicateValue = nil,
@@ -83,12 +85,21 @@ module Arrow
     end
 
     # Per-column statistics and total row count for a table, file, or batch sequence.
+    #
+    # ```
+    # st = Arrow::Stats::TableStats.new(
+    #   row_count: 100_i64,
+    #   columns: {"id" => Arrow::Stats::ColumnStats.new(min: 1_i64, max: 100_i64)},
+    # )
+    # st["id"].max # => 100_i64
+    # ```
     struct TableStats
       # Total logical rows covered by these statistics.
       getter row_count : Int64
       # Map from column name to its aggregated `ColumnStats`.
       getter columns : Hash(String, ColumnStats)
 
+      # Creates a `TableStats` with `row_count` and per-column `ColumnStats` map.
       def initialize(
         @row_count : Int64 = 0_i64,
         @columns : Hash(String, ColumnStats) = {} of String => ColumnStats,
