@@ -4,6 +4,12 @@ module Arrow
     #
     # Returning `true` guarantees zero rows in the file / row group / stripe /
     # zone can satisfy `pred`. Returning `false` means matching rows *may* exist.
+    #
+    # ```
+    # cols = {"age" => Arrow::Stats::ColumnStats.new(null_count: 0_i64, min: 18_i64, max: 65_i64)}
+    # pred = Arrow::Predicate.gt("age", 70_i64)
+    # Arrow::Stats::Pruner.can_prune?(pred, 100_i64, cols) # => true
+    # ```
     module Pruner
       extend self
 

@@ -3,6 +3,16 @@ module Arrow
     # Zero-allocation columnar statistics collector supporting all Arrow
     # primitive, boolean, view string/binary, decimal128, null, and constant
     # arrays while respecting `RecordBatch#selection`.
+    #
+    # ```
+    # pool = Arrow::MemoryPool.new
+    # col = Arrow::Int64Array.from_nullable([10_i64, nil, 42_i64], pool: pool)
+    # stats = Arrow::Stats::Collector.collect_column(col)
+    # stats.min        # => 10_i64
+    # stats.max        # => 42_i64
+    # stats.null_count # => 1_i64
+    # col.release
+    # ```
     module Collector
       extend self
 

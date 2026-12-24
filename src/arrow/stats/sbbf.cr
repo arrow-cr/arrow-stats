@@ -308,6 +308,13 @@ module Arrow
     # Each insert or probe touches a single 32-byte (256-bit) block aligned on a
     # 64-byte cache-line boundary, setting/checking 1 bit in each of its 8 UInt32
     # lanes using the standard Parquet 8-salt multiplicative hash mask.
+    #
+    # ```
+    # sbbf = Arrow::Stats::SplitBlockBloomFilter.for_expected_ndv(1_000_i64, fpp: 0.01)
+    # sbbf.insert("order-42")
+    # sbbf.might_contain?("order-42") # => true
+    # sbbf.might_contain?("order-99") # => false
+    # ```
     struct SplitBlockBloomFilter
       BYTES_PER_BLOCK = 32
       WORDS_PER_BLOCK =  8
@@ -1197,6 +1204,14 @@ module Arrow
 
     # Thread-safe in-memory cache of decoded `SplitBlockBloomFilter`s keyed by
     # `{file_path, row_group_index, column_index}`.
+    #
+    # ```
+    # cache = Arrow::Stats::BloomFilterCache.new
+    # bf = cache.fetch("data.parquet", 0, 1) do
+    #   Arrow::Stats::SplitBlockBloomFilter.for_expected_ndv(100_i64)
+    # end
+    # cache.size # => 1
+    # ```
     class BloomFilterCache
       private struct Entry
         getter filter : SplitBlockBloomFilter?
@@ -1210,22 +1225,28 @@ module Arrow
       @hits = Atomic(Int64).new(0_i64)
       @misses = Atomic(Int64).new(0_i64)
 
+      # Total cache hits observed across `#fetch` calls.
       def hits : Int64
         @hits.get(:relaxed)
       end
 
+      # Total cache misses observed across `#fetch` calls.
       def misses : Int64
         @misses.get(:relaxed)
       end
 
+      # Number of cached `{path, row_group_idx, col_idx}` entries (including cached `nil` misses).
       def size : Int32
         @mutex.read { @entries.size }
       end
 
+      # Removes all cached Bloom filter entries.
       def clear : Nil
         @mutex.write { @entries.clear }
       end
 
+      # Returns the cached `SplitBlockBloomFilter` for `{path, row_group_idx, col_idx}`,
+      # or invokes the block to load and cache it (including negative `nil` results).
       def fetch(
         path : String,
         row_group_idx : Int32,
