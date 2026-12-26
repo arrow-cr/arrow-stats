@@ -3,7 +3,14 @@ module Arrow
     # Sound predicate evaluator over column statistics and partition values.
     #
     # Returning `true` guarantees zero rows in the file / row group / stripe /
-    # zone can satisfy `pred`. Returning `false` means matching rows *may* exist.
+    # zone can satisfy `pred`. Returning `false` means matching rows *may* exist,
+    # also because a bound, a null count or a NaN count is unknown. A single known bound
+    # is used for what it tells.
+    #
+    # Given a schema, literals are converted as by `Predicate#normalize_for_schema`: text
+    # compares with dates and times, and numbers with decimals, by value. A float compares
+    # with a decimal after rounding, as query engines do, so that bounds next to it do not
+    # prune. Without a schema, decimals only compare with unscaled `Int128` literals.
     #
     # ```
     # cols = {"age" => Arrow::Stats::ColumnStats.new(null_count: 0_i64, min: 18_i64, max: 65_i64)}
@@ -77,21 +84,29 @@ module Arrow
       ) : Bool
         return false if target.nil?
         return true if row_count > 0_i64 && null_count >= row_count
-        return false if min.nil? || max.nil?
-
-        cmp_min = Arrow::Predicate.compare_values(min, target)
-        cmp_max = Arrow::Predicate.compare_values(max, target)
-        return false if cmp_min.nil? || cmp_max.nil?
+        # A writer that let a NaN into one bound cannot be trusted with the other.
+        return false if nan?(min) || nan?(max)
 
         case op
-        when .eq?  then cmp_min > 0 || cmp_max < 0
-        when .neq? then cmp_min == 0 && cmp_max == 0
-        when .lt?  then cmp_min >= 0
-        when .lte? then cmp_min > 0
-        when .gt?  then cmp_max <= 0
-        when .gte? then cmp_max < 0
+        when .eq?  then order(min, target, -1) > 0 || order(max, target, 1) < 0
+        when .neq? then order(min, target, -1) == 0 && order(max, target, 1) == 0
+        when .lt?  then order(min, target, -1) >= 0
+        when .lte? then order(min, target, -1) > 0
+        when .gt?  then order(max, target, 1) <= 0
+        when .gte? then order(max, target, 1) < 0
         else            false
         end
+      end
+
+      # How `bound` compares with `target`, or `unknown` if they do not.
+      @[AlwaysInline]
+      private def order(bound : Arrow::PredicateValue, target : Arrow::PredicateValue, unknown : Int32) : Int32
+        Arrow::Predicate.compare_values(bound, target) || unknown
+      end
+
+      @[AlwaysInline]
+      private def nan?(bound : Arrow::PredicateValue) : Bool
+        bound.is_a?(Float32 | Float64) && bound.nan?
       end
 
       private def can_prune_is_null?(
@@ -105,7 +120,7 @@ module Arrow
           end
         end
         if stats = columns[column]?
-          return !stats.has_nulls?
+          return !stats.may_have_nulls?
         end
         false
       end
@@ -127,6 +142,100 @@ module Arrow
         false
       end
 
+      # The data type of a column, prepared for comparisons with many literals.
+      private struct ColumnType
+        getter data_type : Arrow::DataType
+        # Whether literals have another representation than the values.
+        getter? converts : Bool
+        # Scale of the values if they are unscaled decimals.
+        getter scale : Int8?
+
+        def initialize(@data_type)
+          @converts = Arrow::Predicate::Literal.converts?(@data_type)
+          @scale = @converts ? decimal_scale?(@data_type) : nil
+        end
+
+        private def decimal_scale?(type : Arrow::DataType) : Int8?
+          case type.kind
+          when .dictionary?      then decimal_scale?(type.dict_value_type)
+          when .run_end_encoded? then decimal_scale?(type.run_value_type)
+          else                        type.decimal? ? type.decimal_scale : nil
+          end
+        end
+      end
+
+      @[AlwaysInline]
+      private def column_type(column : String, schema : Arrow::Schema?) : ColumnType?
+        data_type_of(column, schema).try { |data_type| ColumnType.new(data_type) }
+      end
+
+      @[AlwaysInline]
+      private def data_type_of(column : String, schema : Arrow::Schema?) : Arrow::DataType?
+        schema.try { |known| Arrow::Predicate::ColumnPath.data_type?(column, known) }
+      end
+
+      # Returns the comparison to make with bounds of a `data_type` column instead of `op`
+      # and `target`.
+      @[AlwaysInline]
+      private def convert(
+        op : Arrow::PredicateOp,
+        target : Arrow::PredicateValue,
+        type : ColumnType?,
+      ) : {Arrow::PredicateOp, Arrow::PredicateValue}
+        return {op, target} unless type && type.converts?
+        literal = Arrow::Predicate::Literal.convert?(target, type.data_type) || return {op, target}
+        return {op, literal.value} if literal.exact? || op.eq?
+        # No value equals a literal that lies between two, so `!=` never excludes anything.
+        range = literal.range_op?(op)
+        range ? {range, literal.value} : {op, target}
+      end
+
+      # As `#can_prune_bounds?` for a column that is not all null, given its type.
+      @[AlwaysInline]
+      private def bounds_exclude?(
+        op : Arrow::PredicateOp,
+        target : Arrow::PredicateValue,
+        min : Arrow::PredicateValue,
+        max : Arrow::PredicateValue,
+        type : ColumnType?,
+      ) : Bool
+        if type.nil?
+          # `Int128` bounds can only be taken for a decimal's.
+          return false if !target.is_a?(Int128) && (min.is_a?(Int128) || max.is_a?(Int128))
+        elsif !target.is_a?(Int128) && (scale = type.scale)
+          return target.is_a?(Float32 | Float64) && decimals_exclude?(op, target.to_f64, min, max, scale)
+        end
+        can_prune_bounds?(op, target, min, max)
+      end
+
+      # Whether decimals from `min` to `max` stay clear of `target` even if both sides are
+      # rounded to `Float64` before they are compared.
+      private def decimals_exclude?(
+        op : Arrow::PredicateOp,
+        target : Float64,
+        min : Arrow::PredicateValue,
+        max : Arrow::PredicateValue,
+        scale : Int8,
+      ) : Bool
+        above = min.is_a?(Int128) && target < decimal_to_f64(min, scale, -1)
+        below = max.is_a?(Int128) && target > decimal_to_f64(max, scale, 1)
+        case op
+        in .eq?        then above || below
+        in .neq?       then false
+        in .lt?, .lte? then above
+        in .gt?, .gte? then below
+        end
+      end
+
+      # The value of an unscaled decimal, moved down (`side` -1) or up (1) by more than any
+      # way to calculate it may be off.
+      private def decimal_to_f64(unscaled : Int128, scale : Int8, side : Int32) : Float64
+        value = unscaled.to_f64 / 10.0 ** scale
+        value + side * value.abs * ROUNDING
+      end
+
+      private ROUNDING = 8 * Float64::EPSILON
+
       private def can_prune_compare?(
         column : String,
         op : Arrow::PredicateOp,
@@ -137,29 +246,54 @@ module Arrow
         schema : Arrow::Schema?,
       ) : Bool
         return false if target.nil?
+        type = column_type(column, schema)
+        op, target = convert(op, target, type)
 
-        if pv = partition_values
-          if pv.has_key?(column)
-            raw = pv[column]
-            return true if raw.nil?
-            parsed = parse_partition_for_compare(raw, column, target, schema)
-            if !parsed.nil? && can_prune_bounds?(op, target, parsed, parsed, null_count: 0_i64, row_count: 1_i64)
-              return true
-            end
-          end
+        if partition_values && partition_values.has_key?(column)
+          raw = partition_values[column] || return true
+          value = type ? Arrow::Predicate.parse_partition_value(raw, type.data_type) : nil
+          return true if partition_excludes?(op, target, raw, value, type)
         end
 
-        stats = columns[column]?
-        return false unless stats
+        stats = columns[column]? || return false
+        stats_exclude?(op, target, stats, type, row_count)
+      end
+
+      # Whether `target` excludes the partition whose value reads `raw`, which is `value` if
+      # the type of the column is known.
+      private def partition_excludes?(
+        op : Arrow::PredicateOp,
+        target : Arrow::PredicateValue,
+        raw : String,
+        value : Arrow::PredicateValue,
+        type : ColumnType?,
+      ) : Bool
+        return false if target.nil?
+        if type.nil?
+          value = parse_partition_like(raw, target)
+          return can_prune_bounds?(op, target, value, value)
+        end
+        bounds_exclude?(op, target, value, value, type)
+      end
+
+      @[AlwaysInline]
+      private def stats_exclude?(
+        op : Arrow::PredicateOp,
+        target : Arrow::PredicateValue,
+        stats : ColumnStats,
+        type : ColumnType?,
+        row_count : Int64,
+      ) : Bool
+        return false if target.nil?
         return true if stats.all_null?(row_count)
 
-        # Conservative under both IEEE 754 (NaN != x is true) and SQL total-order
-        # NaN semantics (NaN > +inf): never prune !=, >, >= if any NaN is present.
-        if stats.nan_count > 0_i64 && (op.neq? || op.gt? || op.gte?)
-          return false
-        end
+        # NaN != x is true. Known NaNs also count as above everything else, as in SQL
+        # engines that order them. Where NaNs are merely possible, that would leave no
+        # float column to prune by > and >=, so IEEE 754 applies: NaN > x is false.
+        return false if op.neq? && stats.may_have_nans?
+        return false if stats.nan_count > 0_i64 && (op.gt? || op.gte?)
 
-        can_prune_bounds?(op, target, stats.min, stats.max, stats.null_count, row_count)
+        bounds_exclude?(op, target, stats.min, stats.max, type)
       end
 
       private def can_prune_in_list?(
@@ -171,18 +305,32 @@ module Arrow
         partition_values : Hash(String, String?)?,
         schema : Arrow::Schema?,
       ) : Bool
-        if negated
-          return false if values.nil? || values.empty?
-          values.any? do |v|
-            !v.nil? && can_prune_compare?(column, Arrow::PredicateOp::Neq, v, row_count, columns, partition_values, schema)
+        return !negated if values.nil? || values.empty?
+        # Looked up once, however long the list.
+        type = column_type(column, schema)
+        stats = columns[column]?
+        partitioned = partition_values.try(&.has_key?(column)) || false
+        raw = partition_values.try(&.[column]?)
+        partition = raw && type ? Arrow::Predicate.parse_partition_value(raw, type.data_type) : nil
+
+        op = negated ? Arrow::PredicateOp::Neq : Arrow::PredicateOp::Eq
+        # Whether each value can be compared with the bounds without further ado.
+        direct = !partitioned && type && !type.converts? && stats && stats.nan_count == 0 &&
+                 !stats.all_null?(row_count) && !(negated && stats.may_have_nans?)
+        values.each do |value|
+          # In SQL 3VL, `col = NULL` is never TRUE, so a NULL element in `IN (...)` can never match.
+          next if value.nil?
+          if direct && stats
+            excluded = can_prune_bounds?(op, value, stats.min, stats.max)
+          else
+            _, value = convert(op, value, type)
+            excluded = partitioned && (raw.nil? || partition_excludes?(op, value, raw, partition, type))
+            excluded ||= stats ? stats_exclude?(op, value, stats, type, row_count) : false
           end
-        else
-          return true if values.nil? || values.empty?
-          values.all? do |v|
-            # In SQL 3VL, `col = NULL` is never TRUE, so a NULL element in `IN (...)` can never match.
-            v.nil? || can_prune_compare?(column, Arrow::PredicateOp::Eq, v, row_count, columns, partition_values, schema)
-          end
+          # One excluded value decides `NOT IN`, one that may match decides `IN`.
+          return negated if excluded == negated
         end
+        !negated
       end
 
       private def can_prune_not?(
@@ -205,6 +353,10 @@ module Arrow
         when .compare?
           val = inner.value
           return false if val.nil?
+          # A NaN row fails every comparison but `!=`, and so satisfies its negation.
+          if !inner.op.neq? && (stats = columns[inner.column]?) && stats.may_have_nans?
+            return false
+          end
           can_prune_compare?(inner.column, inner.op.negate, val, row_count, columns, partition_values, schema)
         when .in_list?
           can_prune_in_list?(inner.column, inner.values, !inner.negated?, row_count, columns, partition_values, schema)
@@ -226,18 +378,8 @@ module Arrow
         end
       end
 
-      private def parse_partition_for_compare(
-        raw : String,
-        column : String,
-        target : Arrow::PredicateValue,
-        schema : Arrow::Schema?,
-      ) : Arrow::PredicateValue
-        if sc = schema
-          if idx = sc.index_of?(column)
-            return Arrow::Predicate.parse_partition_value(raw, sc[idx].data_type)
-          end
-        end
-
+      # Parses a partition value of unknown type as that of `target`.
+      private def parse_partition_like(raw : String, target : Arrow::PredicateValue) : Arrow::PredicateValue
         case target
         when String
           raw

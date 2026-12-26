@@ -17,11 +17,68 @@ describe Arrow::Stats::ColumnStats do
     merged.nan_count.should eq(3_i64)
     merged.distinct_count.should be_nil
 
-    empty = Arrow::Stats::ColumnStats.new(null_count: 4_i64)
-    m2 = empty.merge(s1)
-    m2.null_count.should eq(6_i64)
-    m2.min.should eq(10_i64)
-    m2.max.should eq(50_i64)
+    # Four nulls among an unknown number of rows, so there may be other values.
+    unbounded = Arrow::Stats::ColumnStats.new(null_count: 4_i64)
+    [unbounded.merge(s1), s1.merge(unbounded)].each do |m2|
+      m2.null_count.should eq(6_i64)
+      m2.min.should be_nil
+      m2.max.should be_nil
+    end
+    m3 = unbounded.merge(s1, 4_i64, 10_i64)
+    m3.min.should eq(10_i64)
+    m3.max.should eq(50_i64)
+  end
+
+  it "keeps the other side when merging with the statistics of no rows" do
+    empty = Arrow::Stats::ColumnStats.new
+    empty.empty?.should be_true
+    some = Arrow::Stats::ColumnStats.new(null_count: nil, min: 1, max: 2, distinct_count: 2_i64)
+    some.empty?.should be_false
+    empty.merge(some).should eq(some)
+    some.merge(empty).should eq(some)
+    empty.merge(empty).empty?.should be_true
+    Arrow::Stats::ColumnStats.new(null_count: 0_i64).merge(some).min.should be_nil
+  end
+
+  it "keeps counts unknown through a merge" do
+    known = Arrow::Stats::ColumnStats.new(null_count: 2_i64, min: 1.0, max: 2.0, nan_count: 3_i64)
+    unknown = Arrow::Stats::ColumnStats.new(null_count: nil, min: 0.0, max: 1.0, nan_count: nil)
+    [known.merge(unknown), unknown.merge(known, 10_i64, 10_i64)].each do |merged|
+      merged.null_count.should eq(2_i64) # The least there may be.
+      merged.null_count_known?.should be_false
+      merged.nan_count.should eq(3_i64)
+      merged.nan_count_known?.should be_false
+      merged.min.should eq(0.0)
+      merged.max.should eq(2.0)
+    end
+    unknown.has_nulls?.should be_false
+    unknown.may_have_nulls?.should be_true
+    unknown.may_have_nans?.should be_true
+    known.merge(known).null_count_known?.should be_true
+
+    huge = Arrow::Stats::ColumnStats.new(null_count: Int64::MAX, nan_count: 1_i64)
+    huge.merge(huge).null_count.should eq(Int64::MAX)
+    huge.merge(huge).null_count_known?.should be_false
+    Arrow::Stats::ColumnStats.new(null_count: -1_i64).null_count_known?.should be_false
+    expect_raises(Arrow::ArithmeticError) do
+      Arrow::Stats::TableStats.new(Int64::MAX).merge(Arrow::Stats::TableStats.new(1_i64))
+    end
+  end
+
+  it "takes what a format reports without trusting it too far" do
+    float = Arrow::DataType.float64
+    stats = Arrow::Stats::ColumnStats.reported(float, min: 1.0, max: 2.0, null_count: 0_i64)
+    stats.nan_count_known?.should be_false
+    stats.null_count_known?.should be_true
+    Arrow::Stats::ColumnStats.reported(float, min: 1.0, max: 2.0, null_count: 0_i64, nan_count: 0_i64).may_have_nans?.should be_false
+    Arrow::Stats::ColumnStats.reported(float, min: 1.0, max: Float64::NAN, null_count: 0_i64).min.should be_nil
+    Arrow::Stats::ColumnStats.reported(float, min: 2.0, max: 1.0, null_count: 0_i64).has_bounds?.should be_false
+
+    int = Arrow::Stats::ColumnStats.reported(Arrow::DataType.int32, min: 1, max: 1, null_count: nil, distinct_count: -1_i64)
+    int.may_have_nans?.should be_false
+    int.may_have_nulls?.should be_true
+    int.distinct_count.should be_nil
+    int.min.should eq(1)
   end
 end
 

@@ -1,5 +1,6 @@
 require "sync"
 require "arrow-array"
+require "arrow-predicate"
 
 module Arrow
   module Stats
@@ -311,20 +312,49 @@ module Arrow
         when Arrow::BinaryViewArray
           raw = col.raw_bytes(r)
           xxh64_bytes(raw.to_unsafe, raw.size)
-        when Arrow::BooleanArray    then hash_u32(col.raw_value(r) ? 1_u32 : 0_u32)
-        when Arrow::ConstantArray   then hash_column_row(col.value, 0)
-        when Arrow::DictionaryArray then hash_column_row(col.values, col.keys.raw_value(r).to_i32)
-        else                             nil
+        when Arrow::Float16Array         then hash_f16(col.raw_value(r))
+        when Arrow::FixedSizeBinaryArray then hash_slice(col.raw_bytes(r))
+        when Arrow::BooleanArray         then hash_u32(col.raw_value(r) ? 1_u32 : 0_u32)
+        when Arrow::ConstantArray        then hash_column_row(col.value, 0)
+        when Arrow::DictionaryArray      then hash_column_row(col.values, col.keys.raw_value(r).to_i32)
+        when Arrow::RunEndEncodedArray   then hash_column_row(col.values, col.physical_index(r))
+        else                                  nil
         end
       end
 
-      # Returns true if `dt` is supported for Bloom hashing.
+      # Whether row `row` stands for a null. `ColumnArray#null?` of a dictionary only tells
+      # whether the key is one, and not whether it points at one.
+      # :nodoc:
+      def null_value?(col : Arrow::ColumnArray, row : Int32) : Bool
+        return true if col.null?(row)
+        case col
+        when Arrow::DictionaryArray    then null_value?(col.values, col.keys.raw_value(row))
+        when Arrow::RunEndEncodedArray then null_value?(col.values, col.physical_index(row))
+        when Arrow::ConstantArray      then null_value?(col.value, 0)
+        else                                false
+        end
+      end
+
+      # Hashes a `Float16` value by its two little-endian bytes, as Parquet stores it.
+      @[AlwaysInline]
+      def hash_f16(v : Arrow::Float16) : UInt64
+        bytes = StaticArray[v.bits.to_u8!, (v.bits >> 8).to_u8!]
+        xxh64_bytes(bytes.to_unsafe, 2)
+      end
+
+      # Returns whether `SplitBlockBloomFilter#insert_column` hashes values of type `dt` as
+      # the Parquet format does.
+      #
+      # `Decimal32`, `Decimal64` and `Date64` are hashed too, as the integers that Arrow
+      # stores, but Parquet may store them otherwise. `Decimal128` and `Decimal256` are not
+      # hashed at all, because Parquet's hash of them depends on the width chosen by the writer.
       def supported_type?(dt : Arrow::DataType) : Bool
         case dt.kind
         when .int8?, .int16?, .int32?, .int64?,
              .uint8?, .uint16?, .uint32?, .uint64?,
-             .float32?, .float64?, .utf8_view?, .binary_view?,
-             .boolean?, .date32?, .timestamp?, .duration?
+             .float16?, .float32?, .float64?,
+             .utf8_view?, .binary_view?, .fixed_size_binary?,
+             .boolean?, .date32?, .time32?, .time64?, .timestamp?, .duration?
           true
         else
           false
@@ -402,7 +432,7 @@ module Arrow
         # Parquet SBBF formula: m = -8 * ndv / ln(1 - fpp^(1/8)) bits
         # => bytes = -ndv / ln(1 - fpp^(1/8))
         denom = Math.log(1.0 - (fpp ** (1.0 / 8.0)))
-        raw_bytes = (-ndv.to_f64 / denom).ceil.to_i64
+        raw_bytes = Math.min((-ndv.to_f64 / denom).ceil, MAX_BYTES.to_f64).to_i64
         raw_bytes = MIN_BYTES.to_i64 if raw_bytes < MIN_BYTES.to_i64
         raw_bytes = MAX_BYTES.to_i64 if raw_bytes > MAX_BYTES.to_i64
 
@@ -421,9 +451,10 @@ module Arrow
       end
 
       # Deserializes a Parquet-compatible SBBF byte buffer (raw little-endian 32-byte blocks).
+      # Raises `Arrow::Error` if its size is not that of a filter.
       def self.from_bytes(bytes : Bytes) : SplitBlockBloomFilter
         if bytes.size < MIN_BYTES || (bytes.size % BYTES_PER_BLOCK) != 0
-          raise ArgumentError.new(
+          raise Error.new(
             "Invalid SBBF byte length #{bytes.size}: must be a non-zero multiple of #{BYTES_PER_BLOCK}"
           )
         end
@@ -594,8 +625,22 @@ module Arrow
 
       # Typed membership test helpers
       @[AlwaysInline]
-      def might_contain?(value : Int64 | Int32 | Int16 | Int8 | UInt64 | UInt32 | UInt16 | UInt8 | Float64 | Float32 | String | Bytes | Bool) : Bool
+      def might_contain?(value : Int64 | Int32 | Int16 | Int8 | UInt64 | UInt32 | UInt16 | UInt8 | String | Bytes | Bool) : Bool
         might_contain_hash?(Hasher.hash_value(value))
+      end
+
+      # Membership test for floats. `0.0` and `-0.0` are equal but hash apart, so
+      # both are probed. `NaN` has many bit patterns, so it is never ruled out.
+      @[AlwaysInline]
+      def might_contain?(value : Float64 | Float32) : Bool
+        return true if value.nan? || might_contain_hash?(Hasher.hash_value(value))
+        value == 0 && might_contain_hash?(Hasher.hash_value(-value))
+      end
+
+      # :ditto:
+      def might_contain?(value : Arrow::Float16) : Bool
+        return true if value.nan? || might_contain_hash?(Hasher.hash_f16(value))
+        value == Arrow::Float16.zero && might_contain_hash?(Hasher.hash_f16(-value))
       end
 
       # Alias for `might_contain?`.
@@ -759,6 +804,8 @@ module Arrow
           i &+= 4
         end
         self
+      ensure
+        Arrow.keep_alive(other)
       end
 
       # Serializes to Parquet SBBF-compatible little-endian raw bytes.
@@ -804,7 +851,11 @@ module Arrow
       # Inserts all non-null values from a `ColumnArray` (respecting optional
       # `SelectionVector`). Zero `String` allocations on `Utf8ViewArray`.
       # Uses 4-way unrolled hashing + bit-setting on dense typed columns.
-      # Returns the number of non-null rows inserted.
+      # Returns the number of non-null rows inserted, which leaves out those of types that
+      # cannot be hashed.
+      #
+      # Values are hashed as Arrow stores them. For a filter of a Parquet file, pass the
+      # column in the form in which the file stores it. See `Hasher.supported_type?`.
       def insert_column(col : Arrow::ColumnArray, selection : Arrow::SelectionVector? = nil) : Int64
         inserted = 0_i64
         has_nulls = col.null_count > 0
@@ -949,6 +1000,14 @@ module Arrow
             inserted += 1_i64
           end
         else
+          if selection.nil? && col.is_a?(Arrow::RunEndEncodedArray)
+            col.each_run do |_, count, run|
+              h = Hasher.hash_column_row(col.values, run) || next
+              insert_hash(h)
+              inserted += count
+            end
+            return inserted
+          end
           each_physical_row(col.length, selection) do |r|
             if h = Hasher.hash_column_row(col, r)
               insert_hash(h)
@@ -958,6 +1017,8 @@ module Arrow
         end
 
         inserted
+      ensure
+        Arrow.keep_alive(col, selection)
       end
 
       # Inserts composite multi-column keys into the SBBF (skipping rows where any key is null).
@@ -974,6 +1035,8 @@ module Arrow
           end
         end
         inserted
+      ensure
+        Arrow.keep_alive(cols, selection)
       end
 
       # Vectorized batch filter: probes every active row of `col` against this
@@ -1128,14 +1191,14 @@ module Arrow
           each_physical_row(col.length, selection) do |r|
             next if has_nulls && col.null?(r)
             out_ptr[count] = r.to_u32
-            count &+= might_contain_hash?(Hasher.hash_f64(ptr[r])) ? 1 : 0
+            count &+= might_contain?(ptr[r]) ? 1 : 0
           end
         when Arrow::Float32Array
           ptr = col.values_ptr
           each_physical_row(col.length, selection) do |r|
             next if has_nulls && col.null?(r)
             out_ptr[count] = r.to_u32
-            count &+= might_contain_hash?(Hasher.hash_f32(ptr[r])) ? 1 : 0
+            count &+= might_contain?(ptr[r]) ? 1 : 0
           end
         when Arrow::Utf8ViewArray
           if !has_nulls && selection.nil?
@@ -1183,15 +1246,23 @@ module Arrow
             count &+= might_contain_hash?(Hasher.hash_bytes(raw.to_unsafe, raw.size)) ? 1 : 0
           end
         else
-          each_physical_row(col.length, selection) do |r|
-            if h = Hasher.hash_column_row(col, r)
+          if selection.nil? && col.is_a?(Arrow::RunEndEncodedArray)
+            col.each_run do |row, repeats, run|
+              next unless cell_might_match?(col.values, run)
+              repeats.times { |i| out_ptr[count &+ i] = (row &+ i).to_u32 }
+              count &+= repeats
+            end
+          else
+            each_physical_row(col.length, selection) do |r|
               out_ptr[count] = r.to_u32
-              count &+= might_contain_hash?(h) ? 1 : 0
+              count &+= cell_might_match?(col, r) ? 1 : 0
             end
           end
         end
 
         Arrow::SelectionVector.new(buf, count)
+      ensure
+        Arrow.keep_alive(col, selection)
       end
 
       # Alias for `filter_column`.
@@ -1217,7 +1288,14 @@ module Arrow
         out_ptr = buf.as_ptr(UInt32)
         count = 0
 
-        unless cols.empty?
+        if !cols.all? { |col| hashable?(col) }
+          # `insert_columns` could not record these keys, so no row is ruled out.
+          each_physical_row(cols[0].length, selection) do |r|
+            next if cols.any?(&.null?(r))
+            out_ptr[count] = r.to_u32
+            count += 1
+          end
+        elsif !cols.empty?
           each_physical_row(cols[0].length, selection) do |r|
             if h = hash_composite_row(cols, r)
               if might_contain_hash?(h)
@@ -1229,21 +1307,78 @@ module Arrow
         end
 
         Arrow::SelectionVector.new(buf, count)
+      ensure
+        Arrow.keep_alive(selection, cols)
       end
 
       @[AlwaysInline]
       private def hash_composite_row(cols : Array(Arrow::ColumnArray), r : Int32) : UInt64?
-        h0 = Hasher.hash_column_row(cols[0], r)
+        h0 = hash_key_cell(cols[0], r)
         return nil unless h0
         acc = h0
         i = 1
         while i < cols.size
-          hi = Hasher.hash_column_row(cols[i], r)
+          hi = hash_key_cell(cols[i], r)
           return nil unless hi
           acc = Hasher.combine(acc, hi)
           i += 1
         end
         acc
+      ensure
+        Arrow.keep_alive(cols)
+      end
+
+      # Hashes one cell of a composite key so that equal floats hash alike.
+      @[AlwaysInline]
+      private def hash_key_cell(col : Arrow::ColumnArray, r : Int32) : UInt64?
+        return nil if col.null?(r)
+        case col
+        when Arrow::Float64Array
+          v = col.raw_value(r)
+          Hasher.hash_f64(v == 0 ? 0.0 : (v.nan? ? Float64::NAN : v))
+        when Arrow::Float32Array
+          v = col.raw_value(r)
+          Hasher.hash_f32(v == 0 ? 0.0_f32 : (v.nan? ? Float32::NAN : v))
+        when Arrow::Float16Array
+          v = col.raw_value(r)
+          Hasher.hash_f16(v == Arrow::Float16.zero ? Arrow::Float16.zero : (v.nan? ? Arrow::Float16.new(Float32::NAN) : v))
+        when Arrow::ConstantArray      then hash_key_cell(col.value, 0)
+        when Arrow::DictionaryArray    then hash_key_cell(col.values, col.keys.raw_value(r))
+        when Arrow::RunEndEncodedArray then hash_key_cell(col.values, col.physical_index(r))
+        else                                Hasher.hash_column_row(col, r)
+        end
+      ensure
+        Arrow.keep_alive(col)
+      end
+
+      # Whether cell `r` may have been inserted. A type that cannot be hashed was
+      # never inserted, so its non-null cells are never ruled out.
+      private def cell_might_match?(col : Arrow::ColumnArray, r : Int32) : Bool
+        return false if col.null?(r)
+        case col
+        when Arrow::Float64Array       then might_contain?(col.raw_value(r))
+        when Arrow::Float32Array       then might_contain?(col.raw_value(r))
+        when Arrow::Float16Array       then might_contain?(col.raw_value(r))
+        when Arrow::ConstantArray      then cell_might_match?(col.value, 0)
+        when Arrow::DictionaryArray    then cell_might_match?(col.values, col.keys.raw_value(r))
+        when Arrow::RunEndEncodedArray then cell_might_match?(col.values, col.physical_index(r))
+        else
+          h = Hasher.hash_column_row(col, r)
+          h.nil? || might_contain_hash?(h)
+        end
+      ensure
+        Arrow.keep_alive(col)
+      end
+
+      private def hashable?(col : Arrow::ColumnArray) : Bool
+        case col
+        when Arrow::ConstantArray      then hashable?(col.value)
+        when Arrow::DictionaryArray    then hashable?(col.values)
+        when Arrow::RunEndEncodedArray then hashable?(col.values)
+        else
+          kind = col.data_type.kind
+          Hasher.supported_type?(col.data_type) || kind.decimal32? || kind.decimal64? || kind.date64?
+        end
       end
 
       @[AlwaysInline]
@@ -1258,14 +1393,17 @@ module Arrow
             yield r
           end
         end
+      ensure
+        Arrow.keep_alive(selection)
       end
     end
 
     # Thread-safe in-memory cache of decoded `SplitBlockBloomFilter`s keyed by
-    # `{file_path, row_group_index, column_index}`.
+    # `{file_path, row_group_index, column_index}`. When its entries take up more than
+    # `#max_bytes`, the ones that were used least recently go.
     #
     # ```
-    # cache = Arrow::Stats::BloomFilterCache.new
+    # cache = Arrow::Stats::BloomFilterCache.new(max_bytes: 64_i64 * 1024 * 1024)
     # bf = cache.fetch("data.parquet", 0, 1) do
     #   Arrow::Stats::SplitBlockBloomFilter.for_expected_ndv(100_i64)
     # end
@@ -1274,15 +1412,31 @@ module Arrow
     class BloomFilterCache
       private struct Entry
         getter filter : SplitBlockBloomFilter?
+        getter bytes : Int64
 
-        def initialize(@filter : SplitBlockBloomFilter?)
+        def initialize(@filter : SplitBlockBloomFilter?, @bytes : Int64)
         end
       end
 
-      @mutex = Sync::RWLock.new
+      # Default of `#max_bytes`.
+      DEFAULT_MAX_BYTES = 256_i64 * 1024 * 1024
+
+      # Approximate memory that an entry takes up besides its path and filter.
+      private ENTRY_BYTES = 192_i64
+
+      # Approximate memory that entries may take up.
+      getter max_bytes : Int64
+
+      @lock = Sync::Mutex.new
+      # From the least to the most recently used.
       @entries = Hash({String, Int32, Int32}, Entry).new
+      @bytes = 0_i64
       @hits = Atomic(Int64).new(0_i64)
       @misses = Atomic(Int64).new(0_i64)
+
+      # Creates an empty cache.
+      def initialize(@max_bytes : Int64 = DEFAULT_MAX_BYTES)
+      end
 
       # Total cache hits observed across `#fetch` calls.
       def hits : Int64
@@ -1296,12 +1450,20 @@ module Arrow
 
       # Number of cached `{path, row_group_idx, col_idx}` entries (including cached `nil` misses).
       def size : Int32
-        @mutex.read { @entries.size }
+        @lock.synchronize { @entries.size }
+      end
+
+      # Returns approximately how much memory the entries take up.
+      def bytes : Int64
+        @lock.synchronize { @bytes }
       end
 
       # Removes all cached Bloom filter entries.
       def clear : Nil
-        @mutex.write { @entries.clear }
+        @lock.synchronize do
+          @entries.clear
+          @bytes = 0_i64
+        end
       end
 
       # Returns the cached `SplitBlockBloomFilter` for `{path, row_group_idx, col_idx}`,
@@ -1313,16 +1475,41 @@ module Arrow
         & : -> SplitBlockBloomFilter?
       ) : SplitBlockBloomFilter?
         key = {path, row_group_idx, col_idx}
-        if cached = @mutex.read { @entries[key]? }
+        if cached = find(key)
           @hits.add(1_i64, :relaxed)
           return cached.filter
         end
         @misses.add(1_i64, :relaxed)
         loaded = yield
-        @mutex.write do
-          @entries[key] = Entry.new(loaded)
-        end
+        store(key, Entry.new(loaded, ENTRY_BYTES + path.bytesize + (loaded.try(&.num_bytes) || 0)))
         loaded
+      end
+
+      private def find(key : {String, Int32, Int32}) : Entry?
+        @lock.synchronize do
+          entry = @entries[key]? || return nil
+          unless @entries.last_key? == key
+            @entries.delete(key)
+            @entries[key] = entry
+          end
+          entry
+        end
+      end
+
+      private def store(key : {String, Int32, Int32}, entry : Entry) : Nil
+        @lock.synchronize do
+          remove(key)
+          return if entry.bytes > @max_bytes
+          @entries[key] = entry
+          @bytes += entry.bytes
+          while @bytes > @max_bytes
+            remove(@entries.first_key)
+          end
+        end
+      end
+
+      private def remove(key : {String, Int32, Int32}) : Nil
+        @entries.delete(key).try { |entry| @bytes -= entry.bytes }
       end
     end
   end

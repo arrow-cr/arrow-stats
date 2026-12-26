@@ -1,8 +1,14 @@
 module Arrow
   module Stats
-    # Zero-allocation columnar statistics collector supporting all Arrow
-    # primitive, boolean, view string/binary, decimal128, null, and constant
-    # arrays while respecting `RecordBatch#selection`.
+    # Columnar statistics collector for all Arrow types, which honours
+    # `RecordBatch#selection` and does not allocate per row.
+    #
+    # Bounds are given as a `Predicate` compares them: those of decimals of any width as
+    # unscaled `Int128`, of dates, times and timestamps in the units of the column, and of
+    # `Float16` as `Float32`. A `Decimal256` bound beyond an `Int128` is widened to the limit
+    # of that, or left unknown where there is none. Dictionary and run-end encoded columns
+    # are described like the values they stand for. Lists, structs, maps, unions and
+    # intervals have no order and so only a null count.
     #
     # ```
     # pool = Arrow::MemoryPool.new
@@ -17,7 +23,24 @@ module Arrow
       extend self
 
       # Collects merged `TableStats` across `batches` aligned to `schema`.
-      def collect(schema : Arrow::Schema, batches : Array(Arrow::RecordBatch)) : TableStats
+      #
+      # Where a batch holds dates, times, timestamps or decimals in another unit or scale
+      # than `schema`, their bounds are not comparable and left unknown.
+      #
+      # Every batch must hold every column of `schema`: rows of a batch without a
+      # column are counted in `row_count` but not as nulls of that column. Where a
+      # name repeats, the first column of that name is used.
+      #
+      # With `distinct_counts: true`, also estimates each `ColumnStats#distinct_count` with
+      # a `DistinctSketch`, which takes a few times longer than the rest.
+      def collect(
+        schema : Arrow::Schema,
+        batches : Array(Arrow::RecordBatch),
+        *,
+        distinct_counts : Bool = false,
+      ) : TableStats
+        sketches = {} of String => DistinctSketch
+        uncounted = Set(String).new
         total_rows = 0_i64
         cols = Hash(String, ColumnStats).new(initial_capacity: schema.size)
         schema.fields.each do |field|
@@ -27,21 +50,49 @@ module Arrow
         batches.each do |batch|
           rows = batch.row_count
           next if rows == 0
-          total_rows += rows.to_i64
           sel = batch.selection
 
           batch.schema.fields.each_with_index do |field, col_idx|
-            next unless cols.has_key?(field.name)
+            next unless acc = cols[field.name]?
+            next unless batch.schema.index_of?(field.name) == col_idx
             st = collect_column(batch[col_idx], sel)
-            cols[field.name] = cols[field.name].merge(st)
+            wanted = schema.field(field.name).data_type
+            comparable = same_units?(batch[col_idx].data_type, wanted)
+            st = st.without_bounds unless comparable
+            cols[field.name] = acc.merge(st, total_rows, rows.to_i64)
+            uncounted << field.name unless comparable
+            if distinct_counts && comparable
+              sketch = sketches[field.name] ||= DistinctSketch.new
+              sketch.insert_column(batch[col_idx], sel)
+            end
           end
+          total_rows += rows.to_i64
         end
 
+        sketches.each do |name, sketch|
+          cols[name] = cols[name].with_distinct_count(sketch.distinct_count) unless uncounted.includes?(name)
+        end
         TableStats.new(total_rows, cols)
       end
 
+      # Whether equal numbers in columns of these types mean equal values.
+      private def same_units?(a : Arrow::DataType, b : Arrow::DataType) : Bool
+        a, b = plain(a), plain(b)
+        return a.decimal? == b.decimal? && a.scale == b.scale if a.decimal? || b.decimal?
+        return true unless a.temporal? || b.temporal?
+        a.kind == b.kind && a.time_unit == b.time_unit
+      end
+
+      private def plain(type : Arrow::DataType) : Arrow::DataType
+        case type.kind
+        when .dictionary?      then plain(type.dict_value_type)
+        when .run_end_encoded? then plain(type.run_value_type)
+        else                        type
+        end
+      end
+
       # Collects `ColumnStats` for a single `Arrow::ColumnArray` (optionally
-      # filtered by a `SelectionVector`) using zero-allocation raw pointer loops.
+      # filtered by a `SelectionVector`).
       def collect_column(col : Arrow::ColumnArray, selection : Arrow::SelectionVector? = nil) : ColumnStats
         rows = selection ? selection.length : col.length
         return ColumnStats.new if rows == 0
@@ -50,33 +101,33 @@ module Arrow
         when Arrow::NullColumnArray
           ColumnStats.new(null_count: rows.to_i64)
         when Arrow::ConstantArray
-          if col.value.null?(0)
+          single = collect_column(col.value)
+          if single.has_nulls?
             ColumnStats.new(null_count: rows.to_i64)
           else
-            single = collect_column(col.value)
             nans = single.nan_count > 0_i64 ? rows.to_i64 : 0_i64
             ColumnStats.new(null_count: 0_i64, min: single.min, max: single.max, nan_count: nans)
           end
         when Arrow::Int8Array
-          scan_ordered_primitive(col, rows, selection)
+          scan_primitive(col, rows, selection)
         when Arrow::Int16Array
-          scan_ordered_primitive(col, rows, selection)
+          scan_primitive(col, rows, selection)
         when Arrow::Int32Array
-          scan_ordered_primitive(col, rows, selection)
+          unscaled(scan_primitive(col, rows, selection), col.data_type)
         when Arrow::Int64Array
-          scan_ordered_primitive(col, rows, selection)
+          unscaled(scan_primitive(col, rows, selection), col.data_type)
         when Arrow::UInt8Array
-          scan_ordered_primitive(col, rows, selection)
+          scan_primitive(col, rows, selection)
         when Arrow::UInt16Array
-          scan_ordered_primitive(col, rows, selection)
+          scan_primitive(col, rows, selection)
         when Arrow::UInt32Array
-          scan_ordered_primitive(col, rows, selection)
+          scan_primitive(col, rows, selection)
         when Arrow::UInt64Array
-          scan_ordered_primitive(col, rows, selection)
+          scan_primitive(col, rows, selection)
         when Arrow::Float32Array
-          scan_float_primitive(col, rows, selection)
+          scan_primitive(col, rows, selection)
         when Arrow::Float64Array
-          scan_float_primitive(col, rows, selection)
+          scan_primitive(col, rows, selection)
         when Arrow::BooleanArray
           scan_boolean(col, rows, selection)
         when Arrow::Utf8ViewArray
@@ -85,6 +136,16 @@ module Arrow
           scan_binary_view(col, rows, selection)
         when Arrow::Decimal128Array
           scan_decimal128(col, rows, selection)
+        when Arrow::DictionaryArray
+          scan_dictionary(col, rows, selection)
+        when Arrow::RunEndEncodedArray
+          scan_run_end_encoded(col, rows, selection)
+        when Arrow::Float16Array
+          scan_float16(col, rows, selection)
+        when Arrow::Int256Array
+          scan_int256(col, rows, selection)
+        when Arrow::FixedSizeBinaryArray
+          scan_fixed_size_binary(col, rows, selection)
         else
           scan_fallback_nulls(col, rows, selection)
         end
@@ -105,125 +166,173 @@ module Arrow
         l1 <=> l2
       end
 
-      private def scan_ordered_primitive(col : Arrow::PrimitiveArray(T), rows : Int32, sel : Arrow::SelectionVector?) : ColumnStats forall T
-        ptr = col.values_ptr
-        has_nulls = !col.validity.nil? && col.null_count > 0
+      # Rows handled at a time where some may be null or left out.
+      private CHUNK = 64
 
-        if sel.nil? && !has_nulls
-          mn = ptr[0]
-          mx = mn
-          i = 1
-          while i < rows
-            v = ptr[i]
-            if v < mn
-              mn = v
-            elsif v > mx
-              mx = v
+      private def scan_primitive(col : Arrow::PrimitiveArray(T), rows : Int32, sel : Arrow::SelectionVector?) : ColumnStats forall T
+        values = col.values_ptr
+        validity = col.validity if col.null_count > 0
+        extremes = {% if T < Float %} FloatExtremes(T).new {% else %} IntegerExtremes(T).new {% end %}
+        nulls = fillers = 0_i64
+
+        if sel || validity
+          chunk = uninitialized StaticArray(T, CHUNK)
+          start = 0
+          while start < rows
+            count = Math.min(CHUNK, rows &- start)
+            if sel
+              # Gathers the selected values, then treats them like any others.
+              valid = 0_u64
+              count.times do |i|
+                row = sel[start &+ i].to_i32
+                chunk.to_unsafe[i] = values[row]
+                valid |= (validity && validity.null?(row) ? 0_u64 : 1_u64) << i
+              end
+              source = chunk.to_unsafe
+            elsif validity
+              valid = valid_rows(validity, start, count)
+              source = values + start
+            else
+              break
             end
-            i &+= 1
-          end
-          return ColumnStats.new(null_count: 0_i64, min: mn, max: mx)
-        end
 
-        has_v = false
-        mn = ptr[0]
-        mx = ptr[0]
-        nc = 0_i64
+            missing = count &- valid.popcount.to_i32
+            if missing == count
+              nulls &+= count
+            elsif missing == 0
+              extremes.add(source, count)
+            else
+              nulls &+= missing
+              fillers &+= missing
+              filler = typeof(extremes).filler(source, valid.trailing_zeros_count.to_i32)
+              i = 0
+              while i < count
+                value = source[i] # Even for nulls: without a branch LLVM can vectorize this.
+                chunk.to_unsafe[i] = valid.unsafe_shr(i) & 1 == 1 ? value : filler
+                i &+= 1
+              end
+              extremes.add(chunk.to_unsafe, count)
+            end
+            start &+= count
+          end
+        else
+          extremes.add(values, rows)
+        end
+        nans = {{ T < Float ? "extremes.nan_count &- fillers".id : "0_i64".id }}
+        return ColumnStats.new(null_count: nulls, nan_count: nans) if nulls + nans == rows
+        ColumnStats.new(null_count: nulls, min: extremes.min, max: extremes.max, nan_count: nans)
+      ensure
+        Arrow.keep_alive(col)
+      end
+
+      # `Decimal32` and `Decimal64` columns are stored as plain integers.
+      @[AlwaysInline]
+      private def unscaled(stats : ColumnStats, type : Arrow::DataType) : ColumnStats
+        return stats unless type.decimal?
+        min, max = stats.min, stats.max
+        ColumnStats.new(
+          null_count: stats.null_count,
+          min: min.is_a?(Int32 | Int64) ? min.to_i128 : nil,
+          max: max.is_a?(Int32 | Int64) ? max.to_i128 : nil,
+        )
+      end
+
+      private def scan_float16(col : Arrow::Float16Array, rows : Int32, sel : Arrow::SelectionVector?) : ColumnStats
+        values = col.values_ptr
+        extremes = FloatExtremes(Float32).new
+        chunk = uninitialized StaticArray(Float32, CHUNK)
+        nulls = 0_i64
+        filled = 0
+        each_row(rows, sel) do |row|
+          if col.null?(row)
+            nulls &+= 1
+            next
+          end
+          chunk.to_unsafe[filled] = values[row].to_f32
+          filled &+= 1
+          if filled == CHUNK
+            extremes.add(chunk.to_unsafe, CHUNK)
+            filled = 0
+          end
+        end
+        extremes.add(chunk.to_unsafe, filled)
+        nans = extremes.nan_count
+        return ColumnStats.new(null_count: nulls, nan_count: nans) if nulls + nans == rows
+        ColumnStats.new(null_count: nulls, min: extremes.min, max: extremes.max, nan_count: nans)
+      ensure
+        Arrow.keep_alive(col)
+      end
+
+      private def scan_int256(col : Arrow::Int256Array, rows : Int32, sel : Arrow::SelectionVector?) : ColumnStats
+        values = col.values_ptr
+        nulls = 0_i64
+        min = max = nil.as(Arrow::Int256?)
+        each_row(rows, sel) do |row|
+          if col.null?(row)
+            nulls &+= 1
+            next
+          end
+          value = values[row]
+          min = value if min.nil? || value < min
+          max = value if max.nil? || value > max
+        end
+        return ColumnStats.new(null_count: nulls) unless min && max
+        ColumnStats.new(null_count: nulls, min: bound(min, lower: true), max: bound(max, lower: false))
+      ensure
+        Arrow.keep_alive(col)
+      end
+
+      # The nearest `Int128` that still bounds `value` from below or above, if there is one.
+      private def bound(value : Arrow::Int256, *, lower : Bool) : Int128?
+        limits = {Arrow::Int256.new(Int128::MIN), Arrow::Int256.new(Int128::MAX)}
+        return lower ? nil : Int128::MIN if value < limits[0]
+        return lower ? Int128::MAX : nil if value > limits[1]
+        value.to_i128!
+      end
+
+      private def scan_fixed_size_binary(col : Arrow::FixedSizeBinaryArray, rows : Int32, sel : Arrow::SelectionVector?) : ColumnStats
+        nulls = 0_i64
+        min = max = nil.as(Bytes?)
+        each_row(rows, sel) do |row|
+          if col.null?(row)
+            nulls &+= 1
+            next
+          end
+          value = col.raw_bytes(row)
+          min = value if min.nil? || value < min
+          max = value if max.nil? || value > max
+        end
+        ColumnStats.new(null_count: nulls, min: min.try(&.dup), max: max.try(&.dup))
+      ensure
+        Arrow.keep_alive(col)
+      end
+
+      @[AlwaysInline]
+      private def each_row(rows : Int32, sel : Arrow::SelectionVector?, & : Int32 ->) : Nil
         i = 0
         while i < rows
-          pi = sel ? sel[i].to_i32 : i
-          if has_nulls && col.null?(pi)
-            nc &+= 1_i64
-          else
-            v = ptr[pi]
-            if !has_v
-              mn = v
-              mx = v
-              has_v = true
-            elsif v < mn
-              mn = v
-            elsif v > mx
-              mx = v
-            end
-          end
+          yield sel ? sel[i].to_i32 : i
           i &+= 1
-        end
-
-        if has_v
-          ColumnStats.new(null_count: nc, min: mn, max: mx)
-        else
-          ColumnStats.new(null_count: nc)
         end
       end
 
-      private def scan_float_primitive(col : Arrow::PrimitiveArray(T), rows : Int32, sel : Arrow::SelectionVector?) : ColumnStats forall T
-        ptr = col.values_ptr
-        has_nulls = !col.validity.nil? && col.null_count > 0
-        has_v = false
-        mn = ptr[0]
-        mx = ptr[0]
-        nc = 0_i64
-        nans = 0_i64
-
-        if sel.nil? && !has_nulls
-          i = 0
-          while i < rows
-            v = ptr[i]
-            if v.nan?
-              nans &+= 1_i64
-            elsif !has_v
-              mn = v
-              mx = v
-              has_v = true
-            elsif v < mn
-              mn = v
-            elsif v > mx
-              mx = v
-            end
-            i &+= 1
-          end
-        else
-          i = 0
-          while i < rows
-            pi = sel ? sel[i].to_i32 : i
-            if has_nulls && col.null?(pi)
-              nc &+= 1_i64
-            else
-              v = ptr[pi]
-              if v.nan?
-                nans &+= 1_i64
-              elsif !has_v
-                mn = v
-                mx = v
-                has_v = true
-              elsif v < mn
-                mn = v
-              elsif v > mx
-                mx = v
-              end
-            end
-            i &+= 1
-          end
-        end
-
-        if has_v
-          ColumnStats.new(null_count: nc, min: mn, max: mx, nan_count: nans)
-        else
-          ColumnStats.new(null_count: nc, nan_count: nans)
-        end
+      # Bit `i` tells whether row `start + i` is not null.
+      @[AlwaysInline]
+      private def valid_rows(validity : Arrow::ValidityBitmap, start : Int32, count : Int32) : UInt64
+        buffer = validity.buffer
+        word = Arrow::ValidityBitmap.read_word_at(buffer.data_ptr, buffer.byte_length, validity.bit_offset.to_i64 + start)
+        count == CHUNK ? word : word & ((1_u64 << count) &- 1)
+      ensure
+        Arrow.keep_alive(validity)
       end
 
       private def scan_boolean(col : Arrow::BooleanArray, rows : Int32, sel : Arrow::SelectionVector?) : ColumnStats
         has_nulls = !col.validity.nil? && col.null_count > 0
-        if sel.nil? && !has_nulls
+        if sel.nil?
+          nulls = has_nulls ? col.null_count : 0
+          return ColumnStats.new(null_count: nulls.to_i64) if nulls == rows
           tc = col.true_count
-          has_t = tc > 0
-          has_f = tc < rows
-          return ColumnStats.new(
-            null_count: 0_i64,
-            min: !has_f,
-            max: has_t,
-          )
+          return ColumnStats.new(null_count: nulls.to_i64, min: tc == rows - nulls, max: tc > 0)
         end
 
         has_t = false
@@ -264,6 +373,8 @@ module Arrow
         else
           ColumnStats.new(null_count: nc)
         end
+      ensure
+        Arrow.keep_alive(col)
       end
 
       private def scan_binary_view(col : Arrow::BinaryViewArray, rows : Int32, sel : Arrow::SelectionVector?) : ColumnStats
@@ -281,6 +392,8 @@ module Arrow
         else
           ColumnStats.new(null_count: nc)
         end
+      ensure
+        Arrow.keep_alive(col)
       end
 
       private def scan_view_bytes(
@@ -408,11 +521,82 @@ module Arrow
         else
           ColumnStats.new(null_count: nc)
         end
+      ensure
+        Arrow.keep_alive(col)
+      end
+
+      # Describes the values the rows refer to, not those the dictionary merely contains.
+      # A row is null if its key is null or points at a null value.
+      private def scan_dictionary(col : Arrow::DictionaryArray, rows : Int32, sel : Arrow::SelectionVector?) : ColumnStats
+        values = col.values
+        keys = col.keys.values_ptr
+        validity = col.validity if col.null_count > 0
+        uses = Pointer(Int32).malloc(values.length)
+        i = 0
+        while i < rows
+          row = sel ? sel[i].to_i32 : i
+          unless validity && validity.null?(row)
+            key = keys[row]
+            unless 0 <= key < values.length
+              raise IndexOutOfBoundsError.new("Dictionary key #{key} at row #{row} out of bounds for dictionary size #{values.length}")
+            end
+            uses[key] &+= 1
+          end
+          i &+= 1
+        end
+        describe_used(values, uses, rows)
+      ensure
+        Arrow.keep_alive(col)
+      end
+
+      # Likewise for runs.
+      private def scan_run_end_encoded(col : Arrow::RunEndEncodedArray, rows : Int32, sel : Arrow::SelectionVector?) : ColumnStats
+        uses = Pointer(Int32).malloc(col.values.length)
+        if sel
+          each_row(rows, sel) { |row| uses[col.physical_index(row)] &+= 1 }
+        else
+          col.each_run { |_, count, run| uses[run] &+= count }
+        end
+        describe_used(col.values, uses, rows)
+      end
+
+      # Describes `rows` rows, `uses[i]` of which are the value at `i`; any others are null.
+      private def describe_used(values : Arrow::ColumnArray, uses : Pointer(Int32), rows : Int32) : ColumnStats
+        used = [] of UInt32
+        present = 0_i64
+        nans = 0_i64
+        values.length.times do |entry|
+          next if uses[entry] == 0 || Hasher.null_value?(values, entry)
+          used << entry.to_u32
+          present += uses[entry]
+          nans += uses[entry] if nan?(values, entry)
+        end
+        nulls = rows - present
+        return ColumnStats.new(null_count: nulls) if used.empty?
+
+        entries = Arrow::SelectionVector.from_indices(used)
+        begin
+          bounds = collect_column(values, entries)
+          ColumnStats.new(null_count: nulls, min: bounds.min, max: bounds.max, nan_count: nans)
+        ensure
+          entries.release
+        end
+      end
+
+      private def nan?(values : Arrow::ColumnArray, row : Int32) : Bool
+        case values
+        when Arrow::Float32Array       then values.raw_value(row).nan?
+        when Arrow::Float64Array       then values.raw_value(row).nan?
+        when Arrow::Float16Array       then values.raw_value(row).nan?
+        when Arrow::ConstantArray      then nan?(values.value, 0)
+        when Arrow::DictionaryArray    then nan?(values.values, values.keys.raw_value(row))
+        when Arrow::RunEndEncodedArray then nan?(values.values, values.physical_index(row))
+        else                                false
+        end
       end
 
       private def scan_fallback_nulls(col : Arrow::ColumnArray, rows : Int32, sel : Arrow::SelectionVector?) : ColumnStats
-        has_nulls = !col.validity.nil? && col.null_count > 0
-        return ColumnStats.new unless has_nulls
+        return ColumnStats.new(null_count: 0_i64) if col.null_count == 0
         if sel.nil?
           ColumnStats.new(null_count: col.null_count.to_i64)
         else

@@ -68,7 +68,7 @@ describe Arrow::Stats::SplitBlockBloomFilter do
     expect_raises(ArgumentError) { Arrow::Stats::SplitBlockBloomFilter.optimal_num_bytes(100_i64, 1.0) }
     expect_raises(ArgumentError) { Arrow::Stats::SplitBlockBloomFilter.new(16) }
     expect_raises(ArgumentError) { Arrow::Stats::SplitBlockBloomFilter.new(48) }
-    expect_raises(ArgumentError) { Arrow::Stats::SplitBlockBloomFilter.from_bytes(Bytes.new(12)) }
+    expect_raises(Arrow::Error) { Arrow::Stats::SplitBlockBloomFilter.from_bytes(Bytes.new(12)) }
 
     bf = Arrow::Stats::SplitBlockBloomFilter.for_expected_ndv(1_000_i64, 0.01)
     (bf.blocks_ptr.address % 64_u64).should eq(0_u64)
@@ -226,5 +226,28 @@ describe Arrow::Stats::BloomFilterCache do
     cache.hits.should eq(402_i64)
     cache.clear
     cache.size.should eq(0)
+  end
+
+  it "drops the filters that were used least recently" do
+    cache = Arrow::Stats::BloomFilterCache.new(max_bytes: 3_000_i64)
+    load = ->(name : String) { cache.fetch(name, 0, 0) { Arrow::Stats::SplitBlockBloomFilter.new(1024) } }
+    load.call("a")
+    load.call("b")
+    load.call("a")
+    cache.bytes.should be > 2048
+    load.call("c")
+    cache.size.should eq(2)
+    cache.bytes.should be <= 3_000
+    {"a" => true, "c" => true, "b" => false}.each do |name, kept|
+      loaded = false
+      cache.fetch(name, 0, 0) { loaded = true; nil }
+      loaded.should eq(!kept)
+    end
+    100.times { |i| cache.fetch("missing #{i}", 0, 0) { nil } }
+    cache.bytes.should be <= 3_000
+    cache.fetch("large", 0, 0) { Arrow::Stats::SplitBlockBloomFilter.new(4096) }.not_nil!.num_bytes.should eq(4096)
+    cache.bytes.should be <= 3_000
+    cache.clear
+    {cache.size, cache.bytes}.should eq({0, 0})
   end
 end
